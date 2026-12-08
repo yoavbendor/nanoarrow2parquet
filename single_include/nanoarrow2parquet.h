@@ -32,6 +32,9 @@
 //     bool, fixed_size_binary(N) -- PLAIN encoded.
 //   * variable-width strings/binary (utf8/large_utf8/binary/large_binary) via
 //     dictionary encoding (RLE_DICTIONARY).
+//   * Arrow dictionary columns (dictionary<integer index, utf8/large_utf8/binary/
+//     large_binary>): written as RLE_DICTIONARY BYTE_ARRAY columns, the Arrow dictionary
+//     being the Parquet dictionary. Inside structs; not under lists or maps (refused).
 //   * nullable (OPTIONAL) columns: a column whose Arrow schema sets
 //     ARROW_FLAG_NULLABLE is written with definition levels; the Arrow null
 //     type ("n") becomes an all-null column. REQUIRED columns (non-nullable
@@ -71,7 +74,8 @@ typedef enum N2PCodec {
 // parquet2nanoarrow (tests/oracle_roundtrip.py checks each one).
 //   AUTO              strings: dictionary (RLE_DICTIONARY) when it is smaller, else PLAIN;
 //                     everything else PLAIN
-//   PLAIN             PLAIN everywhere (no dictionary)
+//                     Arrow dictionary columns are always RLE_DICTIONARY, in every mode.
+//   PLAIN             PLAIN everywhere (no dictionary; Arrow dictionary columns excepted, see AUTO)
 //   DELTA             DELTA_BINARY_PACKED for integer columns, DELTA_BYTE_ARRAY (front coding)
 //                     for strings / binary; others as AUTO. Best for sorted or slowly changing data.
 //   BYTE_STREAM_SPLIT BYTE_STREAM_SPLIT for float / double columns (better compression for
@@ -275,7 +279,7 @@ namespace {
 
 // ---- column type mapping -------------------------------------------------
 
-enum class Extract { MemcpyFixed, WidenInt, Bool, ByteArray, Null };
+enum class Extract { MemcpyFixed, WidenInt, Bool, ByteArray, Null, Dictionary };
 
 struct ColumnSpec {
     std::string name;
@@ -284,9 +288,9 @@ struct ColumnSpec {
     bool has_converted = false;
     pq::ConvertedType converted{};
     int type_length = 0;   // FIXED_LEN_BYTE_ARRAY width
-    int src_width = 0;     // MemcpyFixed: element bytes; WidenInt: 1 or 2
-    bool sign_extend = false;  // WidenInt
-    bool large_offsets = false;  // ByteArray: 64-bit offsets
+    int src_width = 0;     // MemcpyFixed: element bytes; WidenInt: 1 or 2; Dictionary: index bytes
+    bool sign_extend = false;  // WidenInt; Dictionary: signed indices
+    bool large_offsets = false;  // ByteArray / Dictionary values: 64-bit offsets
     bool nullable = false;  // OPTIONAL column -> definition levels in each page
 };
 
@@ -366,6 +370,41 @@ std::optional<ColumnSpec> map_format(const char* format, std::string name,
     }
     err = "unsupported Arrow type format: " + std::string(format ? format : "(null)");
     return std::nullopt;
+}
+
+// An Arrow dictionary-encoded column: `node->format` is the index type and `node->dictionary` the
+// values. Written as a BYTE_ARRAY column (utf8 / binary values) whose Parquet dictionary is the
+// Arrow dictionary.
+std::optional<ColumnSpec> map_dictionary(const ArrowSchema* node, std::string name, bool nullable,
+                                         std::string& err) {
+    const char* index = node->format ? node->format : "";
+    const char* value = node->dictionary->format ? node->dictionary->format : "";
+    ColumnSpec s;
+    s.name = std::move(name);
+    s.nullable = nullable;
+    if (std::strcmp(index, "c") == 0) { s.src_width = 1; s.sign_extend = true; }
+    else if (std::strcmp(index, "C") == 0) { s.src_width = 1; }
+    else if (std::strcmp(index, "s") == 0) { s.src_width = 2; s.sign_extend = true; }
+    else if (std::strcmp(index, "S") == 0) { s.src_width = 2; }
+    else if (std::strcmp(index, "i") == 0) { s.src_width = 4; s.sign_extend = true; }
+    else if (std::strcmp(index, "I") == 0) { s.src_width = 4; }
+    else if (std::strcmp(index, "l") == 0) { s.src_width = 8; s.sign_extend = true; }
+    else if (std::strcmp(index, "L") == 0) { s.src_width = 8; }
+    else {
+        err = "column '" + s.name + "': dictionary index format " + index + " is not an integer type";
+        return std::nullopt;
+    }
+    if (std::strcmp(value, "u") == 0 || std::strcmp(value, "U") == 0) {  // utf8 / large_utf8
+        s.has_converted = true; s.converted = pq::ConvertedType::UTF8;
+    } else if (std::strcmp(value, "z") == 0 || std::strcmp(value, "Z") == 0) {  // binary / large_binary
+    } else {
+        err = "column '" + s.name + "': dictionary of " + value + " values is not supported";
+        return std::nullopt;
+    }
+    s.type = pq::Type::BYTE_ARRAY;
+    s.extract = Extract::Dictionary;
+    s.large_offsets = (value[0] == 'U' || value[0] == 'Z');
+    return s;
 }
 
 // ---- nested schema flattening --------------------------------------------
@@ -502,7 +541,18 @@ bool flatten_node(const ArrowSchema* node, const std::string& name, bool optiona
         return true;
     }
     // leaf
-    auto spec = map_format(node->format, name, optional, err);
+    std::optional<ColumnSpec> spec;
+    if (node->dictionary != nullptr) {
+        for (const PathStep& st : steps) {
+            if (st.kind == StepKind::List || st.kind == StepKind::LargeList || st.kind == StepKind::Map) {
+                err = "column '" + name + "': dictionary columns under a list or map are not supported";
+                return false;
+            }
+        }
+        spec = map_dictionary(node, name, optional, err);
+    } else {
+        spec = map_format(node->format, name, optional, err);
+    }
     if (!spec) return false;
     SchemaNode ln;
     ln.name = spec->name; ln.optional = spec->nullable; ln.type = spec->type;
@@ -838,6 +888,84 @@ ByteArrayPages build_byte_array_pages(const ArrowArray& arr, const ColumnSpec& s
     return out;
 }
 
+// An Arrow dictionary column. The Arrow dictionary is the Parquet dictionary, as it stands (every
+// value, PLAIN, in Arrow order); the data page holds the indices of the present rows. Always
+// RLE_DICTIONARY, whatever the N2PEncoding mode. Statistics cover the values the present rows use.
+bool build_dictionary_pages(const ArrowArray& arr, const ColumnSpec& s, const std::uint8_t* validity,
+                            ByteArrayPages& out, std::string& err) {
+    auto fail = [&](const std::string& what) {
+        err = "column '" + s.name + "': " + what;
+        return false;
+    };
+    const ArrowArray* dict = arr.dictionary;
+    if (dict == nullptr) return fail("dictionary column has no dictionary values");
+    if (dict->offset != 0) return fail("dictionary values have a non-zero offset (slices unsupported)");
+    if (dict->null_count > 0) return fail("dictionary values contain nulls");
+    if (dict->n_buffers < 3 || dict->buffers == nullptr) return fail("dictionary values are missing buffers");
+    const auto n_dict = static_cast<std::size_t>(dict->length);
+    if (n_dict > 0 && dict->buffers[1] == nullptr) return fail("dictionary values are missing offsets");
+    if (n_dict > UINT32_MAX) return fail("dictionary has more than 2^32 values");
+
+    const auto* dict_data = static_cast<const std::uint8_t*>(dict->buffers[2]);
+    std::vector<std::string_view> values;
+    values.reserve(n_dict);
+    for (std::size_t i = 0; i < n_dict; ++i) {
+        std::int64_t start = 0, end = 0;
+        if (s.large_offsets) {
+            const auto* off = static_cast<const std::int64_t*>(dict->buffers[1]);
+            start = off[i]; end = off[i + 1];
+        } else {
+            const auto* off = static_cast<const std::int32_t*>(dict->buffers[1]);
+            start = off[i]; end = off[i + 1];
+        }
+        if (start < 0 || end < start) return fail("dictionary values have decreasing offsets");
+        values.emplace_back(reinterpret_cast<const char*>(dict_data + start),
+                            static_cast<std::size_t>(end - start));
+    }
+
+    // Indices of the present rows (nulls carry no index), range-checked against the dictionary.
+    const auto n = static_cast<std::size_t>(arr.length);
+    const auto* index_bytes = static_cast<const std::uint8_t*>(arr.buffers[1]);
+    const int w = s.src_width;
+    std::vector<std::uint32_t> indices;
+    indices.reserve(n);
+    std::vector<std::uint8_t> used(n_dict, 0);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!valid_bit(validity, i)) continue;
+        std::uint64_t raw = 0;
+        for (int b = 0; b < w; ++b) raw |= static_cast<std::uint64_t>(index_bytes[i * w + b]) << (8 * b);
+        if (s.sign_extend && w < 8 && ((raw >> (8 * w - 1)) & 1)) raw |= ~((std::uint64_t{1} << (8 * w)) - 1);
+        const auto v = static_cast<std::int64_t>(raw);  // unsigned 64-bit values above INT64_MAX go negative
+        if (v < 0 || static_cast<std::uint64_t>(v) >= n_dict) {
+            return fail("row " + std::to_string(i) + " has dictionary index " + std::to_string(v) +
+                        ", outside the dictionary of " + std::to_string(n_dict) + " values");
+        }
+        used[static_cast<std::size_t>(v)] = 1;
+        indices.push_back(static_cast<std::uint32_t>(v));
+    }
+
+    std::vector<std::string_view> used_values;
+    for (std::size_t i = 0; i < n_dict; ++i)
+        if (used[i]) used_values.push_back(values[i]);
+    out.stats = nanom::columnar::compute_binary_stats(used_values);
+
+    out.use_dictionary = true;
+    out.data_encoding = pq::Encoding::RLE_DICTIONARY;
+    out.dict_size = n_dict;
+    out.dict_body.clear();
+    out.dict_body.reserve(4 * n_dict);
+    for (std::string_view v : values) {
+        append_le(out.dict_body, static_cast<std::uint32_t>(v.size()));
+        out.dict_body.insert(out.dict_body.end(), v.begin(), v.end());
+    }
+    const int bit_width = dictionary_bit_width(n_dict);
+    out.data_body.clear();
+    out.data_body.push_back(static_cast<std::uint8_t>(bit_width));
+    const auto idx_encoded = encode_rle_dictionary_indices(indices, bit_width);
+    out.data_body.insert(out.data_body.end(), idx_encoded.begin(), idx_encoded.end());
+    return true;
+}
+
 // ---- statistics and fixed-width encodings ----------------------------------
 
 template <class T>
@@ -1102,6 +1230,10 @@ bool validate_child(const ArrowArray& child, const ColumnSpec& s,
         err = "column '" + s.name + "' is missing required buffers";
         return false;
     }
+    if (s.extract == Extract::Dictionary && child.dictionary == nullptr) {
+        err = "column '" + s.name + "' is dictionary-typed but its array has no dictionary";
+        return false;
+    }
     return true;
 }
 
@@ -1210,12 +1342,18 @@ bool serialize_footer(const N2PWriter& w, std::vector<std::byte>& out, std::stri
 // One column chunk's pages: [dictionary page,] data page. `level_prefix` is the data page's leading
 // repetition / definition levels (empty for a REQUIRED column outside any list), `num_levels` the
 // page's value count including nulls, `validity` which entries of `arr` are values.
-void write_leaf_pages(N2PWriter& w, const ArrowArray& arr, const ColumnSpec& s, const std::uint8_t* value_validity,
+// Returns false (with `err`) before writing anything for this leaf when its values are invalid.
+bool write_leaf_pages(N2PWriter& w, const ArrowArray& arr, const ColumnSpec& s, const std::uint8_t* value_validity,
                       const std::vector<std::uint8_t>& level_prefix, std::size_t num_levels, bool has_levels,
-                      ColumnChunkMeta& c) {
+                      ColumnChunkMeta& c, std::string& err) {
     const ArrowArray* child = &arr;
-    if (s.extract == Extract::ByteArray) {
-        ByteArrayPages pages = build_byte_array_pages(*child, s, value_validity, w.encoding);
+    if (s.extract == Extract::ByteArray || s.extract == Extract::Dictionary) {
+        ByteArrayPages pages;
+        if (s.extract == Extract::Dictionary) {
+            if (!build_dictionary_pages(*child, s, value_validity, pages, err)) return false;
+        } else {
+            pages = build_byte_array_pages(*child, s, value_validity, w.encoding);
+        }
         if (pages.stats.has_minmax) {
             c.has_minmax = true;
             c.min_value.assign(pages.stats.min);
@@ -1280,7 +1418,7 @@ void write_leaf_pages(N2PWriter& w, const ArrowArray& arr, const ColumnSpec& s, 
         c.encodings = {enc};
         if (has_levels) c.encodings.push_back(pq::Encoding::RLE);
     }
-
+    return true;
 }
 
 // A leaf under a list or map: shred the batch into levels, then write its pages like any other.
@@ -1343,7 +1481,10 @@ int write_list_leaf(N2PWriter& w, const LeafSpec& leaf, const ArrowArray* batch,
     c.num_values = static_cast<std::int64_t>(sh.def.size());
     c.file_offset = w.offset;
     c.null_count = static_cast<std::int64_t>(sh.def.size() - sh.present_count);
-    write_leaf_pages(w, *leaf_arr, s, value_validity, level_prefix, sh.def.size(), true, c);
+    if (!write_leaf_pages(w, *leaf_arr, s, value_validity, level_prefix, sh.def.size(), true, c, err)) {
+        w.last_error = err;
+        return N2P_INVALID_ARGUMENT;
+    }
     rg.total_byte_size += c.total_uncompressed;
     rg.columns.push_back(std::move(c));
     return N2P_OK;
@@ -1471,7 +1612,10 @@ int write_one_batch(N2PWriter& w, const ArrowSchema* schema, const ArrowArray* b
                 c.null_count = static_cast<std::int64_t>(n - present_count);
             }
 
-            write_leaf_pages(w, *child, s, value_validity, def_prefix, n, D > 0, c);
+            if (!write_leaf_pages(w, *child, s, value_validity, def_prefix, n, D > 0, c, err)) {
+                w.last_error = err;
+                return N2P_INVALID_ARGUMENT;
+            }
             rg.total_byte_size += c.total_uncompressed;
             rg.columns.push_back(std::move(c));
         }
