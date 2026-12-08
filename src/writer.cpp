@@ -671,6 +671,7 @@ bool build_dictionary_pages(const ArrowArray& arr, const ColumnSpec& s, const st
             const auto* off = static_cast<const std::int32_t*>(dict->buffers[1]);
             start = off[i]; end = off[i + 1];
         }
+        if (start < 0 || end < start) return fail("dictionary values have decreasing offsets");
         values.emplace_back(reinterpret_cast<const char*>(dict_data + start),
                             static_cast<std::size_t>(end - start));
     }
