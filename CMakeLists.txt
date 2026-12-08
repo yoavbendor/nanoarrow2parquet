@@ -308,6 +308,10 @@ if(N2P_BUILD_TESTS)
     add_executable(test_strings tests/test_strings.cpp)
     target_link_libraries(test_strings PRIVATE nanoarrow2parquet nanoarrow_static)
 
+    # Arrow dictionary columns (dict<uint16|int8|uint32, utf8|binary>) over three batches, plus the refusals.
+    add_executable(test_dictionary tests/test_dictionary.cpp)
+    target_link_libraries(test_dictionary PRIVATE nanoarrow2parquet nanoarrow_static)
+
     # Native struct-of-arrays path. Links only nanoarrow2parquet -- NOT nanoarrow --
     # to prove the SoA front-end reaches Parquet without the Arrow C builders.
     add_executable(test_soa tests/test_soa.cpp)
@@ -389,6 +393,14 @@ if(N2P_BUILD_TESTS)
                      "$<TARGET_FILE:test_strings> ${CMAKE_CURRENT_BINARY_DIR}/n2p_strings.parquet && \
                       ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_strings.py \
                       ${CMAKE_CURRENT_BINARY_DIR}/n2p_strings.parquet")
+
+        add_test(NAME dictionary_writer COMMAND test_dictionary ${CMAKE_CURRENT_BINARY_DIR}/n2p_dictionary_writer.parquet)
+
+        add_test(NAME dictionary_roundtrip
+                 COMMAND bash -c
+                     "$<TARGET_FILE:test_dictionary> ${CMAKE_CURRENT_BINARY_DIR}/n2p_dictionary.parquet && \
+                      ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_dictionary.py \
+                      ${CMAKE_CURRENT_BINARY_DIR}/n2p_dictionary.parquet")
 
         add_test(NAME soa_roundtrip
                  COMMAND bash -c

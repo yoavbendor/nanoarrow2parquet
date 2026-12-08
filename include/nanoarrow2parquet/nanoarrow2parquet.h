@@ -14,6 +14,9 @@
 //     bool, fixed_size_binary(N) -- PLAIN encoded.
 //   * variable-width strings/binary (utf8/large_utf8/binary/large_binary) via
 //     dictionary encoding (RLE_DICTIONARY).
+//   * Arrow dictionary columns (dictionary<integer index, utf8/large_utf8/binary/
+//     large_binary>): written as RLE_DICTIONARY BYTE_ARRAY columns, the Arrow dictionary
+//     being the Parquet dictionary. Inside structs; not under lists or maps (refused).
 //   * nullable (OPTIONAL) columns: a column whose Arrow schema sets
 //     ARROW_FLAG_NULLABLE is written with definition levels; the Arrow null
 //     type ("n") becomes an all-null column. REQUIRED columns (non-nullable
@@ -53,7 +56,8 @@ typedef enum N2PCodec {
 // parquet2nanoarrow (tests/oracle_roundtrip.py checks each one).
 //   AUTO              strings: dictionary (RLE_DICTIONARY) when it is smaller, else PLAIN;
 //                     everything else PLAIN
-//   PLAIN             PLAIN everywhere (no dictionary)
+//                     Arrow dictionary columns are always RLE_DICTIONARY, in every mode.
+//   PLAIN             PLAIN everywhere (no dictionary; Arrow dictionary columns excepted, see AUTO)
 //   DELTA             DELTA_BINARY_PACKED for integer columns, DELTA_BYTE_ARRAY (front coding)
 //                     for strings / binary; others as AUTO. Best for sorted or slowly changing data.
 //   BYTE_STREAM_SPLIT BYTE_STREAM_SPLIT for float / double columns (better compression for

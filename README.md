@@ -40,6 +40,10 @@ hand-written encoder, and no second copy of `parquet.thrift` to drift out of syn
 - Variable-width strings/binary (`utf8`, `large_utf8`, `binary`, `large_binary`):
   dictionary-encoded (`RLE_DICTIONARY`) when it shrinks the column, otherwise
   `PLAIN` BYTE_ARRAY — chosen automatically per column.
+- **Arrow dictionary columns** (`dictionary<index, utf8|binary>`, index an integer
+  type): written as `RLE_DICTIONARY` BYTE_ARRAY columns whose Parquet dictionary is
+  the Arrow dictionary as it stands. Each batch (row group) writes its own dictionary.
+  Dictionary columns inside structs work; under a list or map they are refused.
 - **Nullable (OPTIONAL) columns**: a column whose Arrow schema sets
   `ARROW_FLAG_NULLABLE` is written with definition levels (only present values are
   stored); the Arrow null type (`n`) becomes an all-null column. Non-nullable
@@ -61,6 +65,7 @@ so the same Arrow data feeds either writer (Parquet or Lance).
 | `c` `s` `C` `S` | INT32 + `INT_8/16` / `UINT_8/16` | widened 1/2 → 4 bytes |
 | `w:N` | FIXED_LEN_BYTE_ARRAY (`type_length=N`) | memcpy |
 | `u` `U` `z` `Z` | BYTE_ARRAY | `RLE_DICTIONARY` or `PLAIN`, chosen per column by size |
+| `dictionary<c C s S i I l L, u U z Z>` | BYTE_ARRAY | always `RLE_DICTIONARY` (the Arrow dictionary is the Parquet dictionary), in every encoding mode; other value types refused |
 | `n` | all-null INT32 | OPTIONAL, every value null |
 | `+s` | group (struct) | nested, recurses to leaf columns |
 | `+l` `+L` | `LIST` group: `list` / `element` (three-level) | repetition + definition levels, any nesting (lists of lists, of structs, structs of lists) |
