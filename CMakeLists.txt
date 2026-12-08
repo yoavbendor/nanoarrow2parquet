@@ -363,11 +363,14 @@ if(N2P_BUILD_TESTS)
             set_tests_properties(oracle_roundtrip PROPERTIES FIXTURES_REQUIRED arrow_rs_oracle)
         endif()
 
-        add_test(NAME smoke_pyarrow
-                 COMMAND ${CMAKE_COMMAND} -E env
-                         N2P_DEMO=$<TARGET_FILE:arrow2parquet_demo>
-                         PYTHON=${Python3_EXECUTABLE}
-                         bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/smoke_pyarrow_roundtrip.sh)
+        # The demo binary exists only when examples are built.
+        if(N2P_BUILD_EXAMPLES)
+            add_test(NAME smoke_pyarrow
+                     COMMAND ${CMAKE_COMMAND} -E env
+                             N2P_DEMO=$<TARGET_FILE:arrow2parquet_demo>
+                             PYTHON=${Python3_EXECUTABLE}
+                             bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/smoke_pyarrow_roundtrip.sh)
+        endif()
 
         add_test(NAME nullable_roundtrip
                  COMMAND bash -c
